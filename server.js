@@ -8,9 +8,15 @@ import cors from 'cors'
 import QRCode from 'qrcode'
 import { assertRuntimeConfig, config } from './src/config.js'
 import { closeDb, migrate, pingDb } from './src/db.js'
+import { loadWhatsappEnabled } from './src/state.js'
 import {
+  applyPausedState,
+  isPaused,
   isReady,
+  pauseWhatsApp,
   restartWhatsApp,
+  resumeWhatsApp,
+  sendImage,
   sendText,
   startWhatsApp,
   stopWhatsApp,
@@ -38,7 +44,42 @@ function memorySnapshot() {
 
 const app = express()
 app.use(cors())
-app.use(express.json({ limit: '64kb' }))
+app.use(express.json({ limit: '8mb' }))
+
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024
+const MAX_CAPTION_LEN = 1024
+
+function decodeImagePayload(body) {
+  const raw = typeof body?.imageBase64 === 'string' ? body.imageBase64.trim() : ''
+  if (!raw) return null
+  const mimeType = typeof body?.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : ''
+  if (!ALLOWED_IMAGE_TYPES.has(mimeType)) {
+    const err = new Error('Imagem inválida. Use JPEG, PNG ou WEBP.')
+    err.statusCode = 400
+    throw err
+  }
+  const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw
+  let buffer
+  try {
+    buffer = Buffer.from(base64, 'base64')
+  } catch {
+    const err = new Error('Imagem inválida.')
+    err.statusCode = 400
+    throw err
+  }
+  if (!buffer.length) {
+    const err = new Error('Imagem vazia.')
+    err.statusCode = 400
+    throw err
+  }
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    const err = new Error('Imagem demasiado grande (máx. 4 MB).')
+    err.statusCode = 400
+    throw err
+  }
+  return { buffer, mimeType }
+}
 
 function authMiddleware(req, res, next) {
   if (!config.token) {
@@ -82,12 +123,15 @@ app.get('/health', async (_req, res) => {
     db = false
   }
   const sessionReady = isReady()
+  const enabled = !isPaused()
   res.json({
     ok: db,
+    enabled,
     whatsapp: sessionReady,
-    awaitingQr: Boolean(waState.lastQr) && !sessionReady,
+    awaitingQr: enabled && Boolean(waState.lastQr) && !sessionReady,
     db: db ? 'connected' : 'error',
     session: waState.status,
+    media: true,
     uptimeSec: Math.round((Date.now() - startedAt) / 1000),
     memory: memorySnapshot(),
     initError: waState.initError || undefined,
@@ -95,11 +139,14 @@ app.get('/health', async (_req, res) => {
 })
 
 app.get('/status', authMiddleware, (_req, res) => {
+  const enabled = !isPaused()
   res.json({
+    enabled,
     connected: isReady(),
-    awaitingQr: Boolean(waState.lastQr) && !isReady(),
+    awaitingQr: enabled && Boolean(waState.lastQr) && !isReady(),
     lastQrAt: waState.lastQrAt ? waState.lastQrAt.toISOString() : null,
     session: waState.status,
+    media: true,
   })
 })
 
@@ -128,6 +175,14 @@ app.get('/qr', authMiddleware, async (_req, res) => {
 })
 
 app.get('/pair', pairAuth, async (_req, res) => {
+  if (isPaused()) {
+    return res.type('html').send(`<!DOCTYPE html>
+<html lang="pt"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Rove+ WhatsApp</title>
+<style>body{font-family:system-ui,sans-serif;background:#0a0a0c;color:#eee;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}
+.box{max-width:420px;padding:32px;border-radius:16px;border:1px solid #333;background:#141418}</style></head>
+<body><div class="box"><p>WhatsApp desactivado.</p><p>Active-o no painel para voltar a ligar a sessão.</p></div></body></html>`)
+  }
   if (isReady()) {
     return res.type('html').send(`<!DOCTYPE html>
 <html lang="pt"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -169,18 +224,67 @@ h1{font-size:1.15rem;margin:0 0 8px}p{color:#aaa;font-size:0.9rem;line-height:1.
 })
 
 app.post('/restart', authMiddleware, async (_req, res) => {
+  if (isPaused()) {
+    return res.status(409).json({
+      success: false,
+      error: 'WhatsApp desactivado. Active-o primeiro com POST /start.',
+    })
+  }
   try {
     await restartWhatsApp()
     res.json({ success: true, message: 'Cliente WhatsApp reiniciado. Aguarde o QR em /pair se necessário.' })
   } catch (e) {
-    res.status(500).json({
+    res.status(e.statusCode || 500).json({
       success: false,
       error: e instanceof Error ? e.message : 'Falha ao reiniciar',
     })
   }
 })
 
+app.post('/start', authMiddleware, async (_req, res) => {
+  try {
+    await resumeWhatsApp()
+    res.json({
+      success: true,
+      enabled: true,
+      connected: isReady(),
+      awaitingQr: Boolean(waState.lastQr) && !isReady(),
+      message: isReady()
+        ? 'WhatsApp activado e ligado.'
+        : 'WhatsApp activado. Aguarde o QR em /pair se necessário.',
+    })
+  } catch (e) {
+    res.status(500).json({
+      success: false,
+      error: e instanceof Error ? e.message : 'Falha ao activar',
+    })
+  }
+})
+
+app.post('/stop', authMiddleware, async (_req, res) => {
+  try {
+    await pauseWhatsApp()
+    res.json({
+      success: true,
+      enabled: false,
+      connected: false,
+      message: 'WhatsApp desactivado. A sessão foi desligada.',
+    })
+  } catch (e) {
+    res.status(500).json({
+      success: false,
+      error: e instanceof Error ? e.message : 'Falha ao desactivar',
+    })
+  }
+})
+
 app.post('/send', authMiddleware, async (req, res) => {
+  if (isPaused()) {
+    return res.status(503).json({
+      success: false,
+      error: 'WhatsApp desactivado.',
+    })
+  }
   if (!isReady()) {
     return res.status(503).json({
       success: false,
@@ -194,11 +298,29 @@ app.post('/send', authMiddleware, async (req, res) => {
   if (!phone || typeof phone !== 'string') {
     return res.status(400).json({ success: false, error: 'Campo "phone" é obrigatório' })
   }
-  if (!message || typeof message !== 'string') {
+
+  let image = null
+  try {
+    image = decodeImagePayload(req.body || {})
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Imagem inválida',
+    })
+  }
+
+  const text = typeof message === 'string' ? message : ''
+  if (!image && !text) {
     return res.status(400).json({ success: false, error: 'Campo "message" é obrigatório' })
   }
-  if (message.length > 4096) {
+  if (text.length > 4096) {
     return res.status(400).json({ success: false, error: 'Mensagem demasiado longa (máx. 4096 caracteres)' })
+  }
+  if (image && text.length > MAX_CAPTION_LEN) {
+    return res.status(400).json({
+      success: false,
+      error: `Legenda demasiado longa (máx. ${MAX_CAPTION_LEN} caracteres)`,
+    })
   }
 
   const normalizedPhone = phone.replace(/\D/g, '').replace(/^0+/, '')
@@ -207,9 +329,13 @@ app.post('/send', authMiddleware, async (req, res) => {
   }
 
   try {
-    await sendText(normalizedPhone, message)
+    if (image) {
+      await sendImage(normalizedPhone, image.buffer, image.mimeType, text)
+    } else {
+      await sendText(normalizedPhone, text)
+    }
     console.log(`[WhatsApp] Enviado para ${normalizedPhone.slice(0, 6)}…`)
-    res.json({ success: true, message: 'Mensagem enviada' })
+    res.json({ success: true, message: image ? 'Imagem enviada' : 'Mensagem enviada' })
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     console.error('[WhatsApp] Erro ao enviar:', errMsg)
@@ -230,13 +356,20 @@ async function main() {
 
   const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(`API WhatsApp Rove+ em http://0.0.0.0:${config.port}`)
-    console.log('Endpoints: GET /health, GET /pair?token=…, GET /status, POST /send')
+    console.log('Endpoints: GET /health, GET /pair?token=…, GET /status, POST /send, POST /start, POST /stop')
+    console.log('Envio: texto ou imagem JPEG/PNG/WEBP com legenda.')
     console.log(`Motor: Baileys (sem Chromium). Sessão: ${config.sessionId}`)
   })
 
-  startWhatsApp().catch((err) => {
-    console.error('[WhatsApp] Arranque falhou:', err.message)
-  })
+  const enabled = await loadWhatsappEnabled()
+  if (enabled) {
+    startWhatsApp().catch((err) => {
+      console.error('[WhatsApp] Arranque falhou:', err.message)
+    })
+  } else {
+    applyPausedState()
+    console.log('[WhatsApp] Arranque em pausa: sessão desactivada.')
+  }
 
   const shutdown = async (signal) => {
     console.log(`[API] ${signal} recebido. A encerrar…`)

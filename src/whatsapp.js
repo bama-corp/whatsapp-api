@@ -10,7 +10,7 @@ import {
   releaseSessionLock,
   startLockHeartbeat,
 } from './session-lock.js'
-import { saveConnectionState } from './state.js'
+import { saveConnectionState, saveWhatsappEnabled } from './state.js'
 
 const logger = pino({ level: 'silent' })
 
@@ -27,6 +27,7 @@ let starting = false
 let reconnectTimer = null
 let reconnectAttempts = 0
 let shuttingDown = false
+let paused = false
 
 export const waState = {
   connected: false,
@@ -58,7 +59,7 @@ function backoffMs(attempt) {
 }
 
 function scheduleReconnect(delayMs) {
-  if (shuttingDown || reconnectTimer || waState.loggedOut) return
+  if (shuttingDown || paused || reconnectTimer || waState.loggedOut) return
   if (reconnectAttempts >= config.maxReconnectAttempts) {
     waState.initError = 'Limite de reconexões atingido. Use POST /restart.'
     setStatus('reconnect_exhausted', waState.initError)
@@ -90,11 +91,24 @@ async function destroySocket() {
 }
 
 export function isReady() {
-  return Boolean(waState.connected && sock?.user?.id)
+  return Boolean(!paused && waState.connected && sock?.user?.id)
+}
+
+export function isPaused() {
+  return paused
+}
+
+export function applyPausedState() {
+  paused = true
+  waState.connected = false
+  waState.awaitingQr = false
+  waState.lastQr = null
+  waState.initError = null
+  setStatus('disabled', 'WhatsApp desactivado.')
 }
 
 export async function startWhatsApp() {
-  if (starting || shuttingDown) return
+  if (starting || shuttingDown || paused) return
   starting = true
   try {
     const locked = await acquireSessionLock()
@@ -141,6 +155,7 @@ export async function startWhatsApp() {
     })
 
     sock.ev.on('connection.update', async (update) => {
+      if (paused || shuttingDown) return
       const { connection, lastDisconnect, qr } = update
       if (qr) {
         waState.lastQr = qr
@@ -206,6 +221,11 @@ export async function startWhatsApp() {
 }
 
 export async function restartWhatsApp({ logout = false } = {}) {
+  if (paused) {
+    const err = new Error('WhatsApp desactivado. Use POST /start para activar.')
+    err.statusCode = 409
+    throw err
+  }
   clearReconnectTimer()
   reconnectAttempts = 0
   waState.loggedOut = false
@@ -218,6 +238,40 @@ export async function restartWhatsApp({ logout = false } = {}) {
   await startWhatsApp()
 }
 
+export async function pauseWhatsApp() {
+  paused = true
+  clearReconnectTimer()
+  reconnectAttempts = 0
+  waState.connected = false
+  waState.awaitingQr = false
+  waState.lastQr = null
+  waState.initError = null
+  try {
+    if (saveCredsFn) await saveCredsFn()
+  } catch {
+    /* ignore */
+  }
+  await destroySocket()
+  try {
+    await releaseSessionLock()
+  } catch {
+    /* ignore */
+  }
+  setStatus('disabled', 'WhatsApp desactivado.')
+  await saveWhatsappEnabled(false)
+  console.log('[WhatsApp] Sessão pausada. Envios e reconexão ficam desligados.')
+}
+
+export async function resumeWhatsApp() {
+  paused = false
+  waState.loggedOut = false
+  waState.initError = null
+  reconnectAttempts = 0
+  await saveWhatsappEnabled(true)
+  console.log('[WhatsApp] A activar sessão…')
+  await startWhatsApp()
+}
+
 export async function sendText(phone, message) {
   if (!isReady()) {
     const err = new Error('WhatsApp não está conectado. Abra /pair e escaneie o QR Code.')
@@ -226,6 +280,20 @@ export async function sendText(phone, message) {
   }
   const jid = `${phone}@s.whatsapp.net`
   await sock.sendMessage(jid, { text: message })
+}
+
+export async function sendImage(phone, buffer, mimeType, caption) {
+  if (!isReady()) {
+    const err = new Error('WhatsApp não está conectado. Abra /pair e escaneie o QR Code.')
+    err.statusCode = 503
+    throw err
+  }
+  const jid = `${phone}@s.whatsapp.net`
+  await sock.sendMessage(jid, {
+    image: buffer,
+    mimetype: mimeType,
+    caption: caption || undefined,
+  })
 }
 
 export async function stopWhatsApp() {
