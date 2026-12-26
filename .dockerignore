@@ -1,7 +1,9 @@
 node_modules
 .wwebjs_auth
 .wwebjs_cache
+.wwebjs_auth-verify
 .git
 .env
 *.md
 test-api.js
+scripts

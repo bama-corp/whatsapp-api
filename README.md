@@ -1,186 +1,72 @@
-# API de WhatsApp - Rove+ Painel
+# API de WhatsApp — Rove+ / Plural / PH
 
-Microservico Node.js que recebe chamadas HTTP e envia mensagens via WhatsApp Web (`whatsapp-web.js`).
+Microserviço Node.js que envia mensagens via WhatsApp usando **Baileys** (WebSocket). Não usa Chromium nem Puppeteer.
 
 ## Requisitos
 
-- Node.js 18+
-- Numero de WhatsApp para ligar via QR Code
+- Node.js 20+
+- PostgreSQL (Neon ou outro Postgres externo)
+- Número de WhatsApp para ligar via QR Code
 
-## Instalacao
+## Instalação
 
 ```bash
 cd whatsapp-api
 npm install
 ```
 
-## Arrancar o servico
+Copia `.env.example` para `.env` e define as variáveis. Este processo **não lê** `.env` sozinho: exporta as variáveis no ambiente, ou usa o Render.
+
+## Arrancar
 
 ```bash
 npm start
 ```
 
-Ou diretamente:
+Por defeito: `http://localhost:3002` (ou `PORT`).
 
-```bash
-node server.js
-```
+## Ligar o WhatsApp
 
-Por defeito, a API sobe em `http://localhost:3002` (ou `PORT` se definida).
+1. Arranca a API.
+2. Abre `/pair?token=WHATSAPP_TOKEN`.
+3. No telemóvel: WhatsApp → Dispositivos ligados → Ligar um dispositivo.
+4. A sessão fica cifrada no PostgreSQL. Reinícios não pedem QR se as credenciais continuarem válidas.
 
-## Ligar o WhatsApp (QR Code)
+## Variáveis de ambiente
 
-1. Arranca a API com `npm start`.
-2. No terminal vai aparecer um QR Code.
-3. No telemovel: WhatsApp -> Dispositivos ligados -> Ligar um dispositivo.
-4. Escaneia o QR.
-5. Quando conectar, o terminal mostra: `WhatsApp conectado!`.
-
-A sessao fica persistida em `.wwebjs_auth/` (ou no caminho de `WWEBJS_AUTH_PATH`).
-
-## Variaveis de ambiente
-
-| Variavel | Obrigatorio | Descricao |
+| Variável | Obrigatório | Descrição |
 |---|---|---|
-| `PORT` | Nao | Porta da API (default: `3002`). |
-| `WHATSAPP_TOKEN` | Recomendado | Token para proteger endpoints (`Authorization: Bearer ...`). |
-| `WWEBJS_AUTH_PATH` | Nao | Caminho da sessao local do WhatsApp (default: `./.wwebjs_auth`). |
-
-Exemplo `.env`:
-
-```env
-PORT=3002
-WHATSAPP_TOKEN=seu_token_secreto
-WWEBJS_AUTH_PATH=./.wwebjs_auth
-```
+| `PORT` | Não | Render define. Local: `3002`. |
+| `WHATSAPP_TOKEN` | Sim | Bearer dos endpoints protegidos. |
+| `DATABASE_URL` | Sim | Postgres para credenciais e lock da sessão. |
+| `SESSION_ENCRYPTION_KEY` | Sim em produção | Cifra as chaves em repouso. |
+| `WA_SESSION_ID` | Não | Default: `default`. |
 
 ## Endpoints
 
-### `GET /status`
+| Método | Rota | Auth | Descrição |
+|---|---|---|---|
+| GET | `/health` | Não | Estado da API, WhatsApp, DB, memória |
+| GET | `/status` | Bearer | Ligação |
+| GET | `/qr` | Bearer | QR em JSON |
+| GET | `/pair` | Bearer ou `?token=` | Página HTML do QR |
+| POST | `/restart` | Bearer | Reinicia o socket |
+| POST | `/send` | Bearer | `{ phone, message }` |
 
-Retorna estado da ligacao com o WhatsApp.
+O contrato de `/send` e `/health` mantém-se para o painel Plural/PH.
 
-```json
-{ "connected": true }
-```
+## Render Free
 
-### `POST /send`
+1. Runtime **Node** (já não precisas de Docker/Chromium).
+2. Plano Free: 512 MB, **suspende após 15 min sem tráfego**. Isto não garante 24/7.
+3. Define `WHATSAPP_TOKEN`, `DATABASE_URL`, `SESSION_ENCRYPTION_KEY`.
+4. Health check: `/health`.
+5. No painel: `WHATSAPP_API_URL=https://O-SERVICO.onrender.com`.
 
-Envia mensagem para um numero.
+Não uses o Postgres Free do Render como sessão: expira e o disco do serviço é efémero. Usa Neon (ou outro Postgres persistente).
 
-Headers:
-
-- `Content-Type: application/json`
-- `Authorization: Bearer <WHATSAPP_TOKEN>` (quando `WHATSAPP_TOKEN` estiver definido)
-
-Body:
-
-```json
-{
-  "phone": "244912345678",
-  "message": "texto da mensagem"
-}
-```
-
-Resposta de sucesso:
-
-```json
-{
-  "success": true,
-  "message": "Mensagem enviada"
-}
-```
-
-Erros comuns:
-
-- `400`: phone/message invalidos
-- `401`: token ausente/invalido (se token configurado)
-- `503`: WhatsApp nao conectado
-- `500`: falha no envio
-
-### `GET /pair`
-
-Página HTML com QR Code (ideal no Railway). Atualiza automaticamente até ligar.
-
-### `GET /qr`
-
-JSON com QR em data URL (requer Bearer token se configurado).
-
-### `GET /health`
-
-Health check simples (util para monitorizacao):
-
-```json
-{ "ok": true, "whatsapp": true }
-```
-
-## Teste rapido
-
-Na pasta `whatsapp-api`:
+## Teste
 
 ```bash
-node test-api.js
+WHATSAPP_TOKEN=... node test-api.js
 ```
-
-Enviar para outro numero:
-
-```bash
-node test-api.js 244912345678
-```
-
-Se usares token:
-
-- Windows (PowerShell):
-  ```powershell
-  $env:WHATSAPP_TOKEN="seu_token"
-  node test-api.js
-  ```
-- Linux/macOS:
-  ```bash
-  WHATSAPP_TOKEN=seu_token node test-api.js
-  ```
-
-## Integracao com o backend do Rove+
-
-No backend principal, configura:
-
-- `WHATSAPP_API_URL=http://localhost:3002`
-- `WHATSAPP_TOKEN=<mesmo valor da API WhatsApp>`
-
-A API espera payload no formato:
-
-```json
-{
-  "phone": "244...",
-  "message": "..."
-}
-```
-
-## Producao (Railway — recomendado)
-
-Deploy com Docker + volume persistente. Guia completo: [RAILWAY.md](./RAILWAY.md) e no painel `docs/RAILWAY-WHATSAPP.md`.
-
-Resumo:
-
-1. Deploy do repo no [Railway](https://railway.app) (Dockerfile incluído).
-2. Variáveis: `WHATSAPP_TOKEN`, `WWEBJS_AUTH_PATH=/data/.wwebjs_auth`.
-3. Volume montado em `/data`.
-4. Abrir `https://SEU-DOMINIO/pair` e escanear o QR.
-5. No painel Vercel: `WHATSAPP_API_URL` + `WHATSAPP_TOKEN` (mesmo token).
-
-## Producao (VPS local)
-
-- Mantem o servico sempre ligado.
-- Usa volume persistente para `WWEBJS_AUTH_PATH`.
-- Configura `WHATSAPP_TOKEN` em producao.
-- Na primeira execucao, faz o scan do QR nos logs/terminal.
-
-## Fluxo resumido
-
-```text
-Rove+ Backend -> POST /send -> WhatsApp API -> whatsapp-web.js -> WhatsApp Web -> cliente recebe
-```
-
----
-
-Arquivo principal da API: `whatsapp-api/server.js`.
